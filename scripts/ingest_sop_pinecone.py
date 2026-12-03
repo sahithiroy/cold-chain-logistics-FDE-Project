@@ -1,9 +1,9 @@
 """
 Phase 1 - SOP ingestion.
 
-Loads the cold-chain SOP documents (PDF, Word .docx or Markdown, from a local
-folder or an S3 bucket), converts them to Markdown, splits them into
-section-level chunks, embeds them with a local
+Loads the cold-chain SOP documents (PDF, Word .docx, Markdown, CSV, SQL or
+text, from a local folder or an S3 bucket) into LangChain Documents through
+document_loaders, splits them into section-level chunks, embeds them with a local
 sentence-transformer model and upserts them into a Pinecone serverless index
 so the agent can retrieve policy at query time.
 
@@ -32,8 +32,8 @@ from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_pinecone import PineconeVectorStore
 from langchain_text_splitters import MarkdownHeaderTextSplitter, RecursiveCharacterTextSplitter
 from pinecone import Pinecone, ServerlessSpec
-from exception import ConfigError
-from sop_parsers import SUPPORTED_EXTENSIONS, UnsupportedFormatError, to_markdown
+from document_loaders import SUPPORTED_EXTENSIONS, load_file
+from exception import ConfigError, UnsupportedFormatError
 # __file__ is 'scripts/ingest_sop_pinecone.py'
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
@@ -123,7 +123,7 @@ class SOPDocument:
 
     name: str      # file name, e.g. 'SOP-002_escalation_tiers.pdf'
     location: str  # full path or s3:// URI, kept as metadata for traceability
-    data: bytes    # raw file content; parsed by sop_parsers.to_markdown()
+    data: bytes    # raw file content; parsed by document_loaders.load_file()
 
 
 class SOPSource(Protocol):
@@ -137,7 +137,7 @@ def _is_sop_file(name: str) -> bool:
 
 
 class LocalSOPSource:
-    """Reads SOP files (PDF, DOCX, MD) from a folder on disk."""
+    """Reads SOP files (any supported format) from a folder on disk."""
 
     def __init__(self, sop_dir: Path) -> None:
         self.sop_dir = sop_dir
@@ -151,7 +151,7 @@ class LocalSOPSource:
 
 
 class S3SOPSource:
-    """Reads SOP files (PDF, DOCX, MD) from an S3 bucket under a key prefix."""
+    """Reads SOP files (any supported format) from an S3 bucket under a key prefix."""
 
     def __init__(self, bucket: str, prefix: str = "", region: str | None = None) -> None:
         self.bucket = bucket
@@ -228,10 +228,19 @@ class SOPIngestionPipeline:
         return self.source.load()
 
     def chunk_document(self, doc: SOPDocument) -> tuple[list[Document], list[str]]:
-        """Convert one SOP to Markdown and split it into section-level chunks with stable IDs."""
-        text = to_markdown(doc.name, doc.data)
-        sop_id = self._sop_id(doc.name, text)
-        sections = self._size_splitter.split_documents(self._header_splitter.split_text(text))
+        """Load one SOP file into Documents and split them into section-level chunks with stable IDs."""
+        loaded = load_file(doc.name, doc.data)
+        sop_id = self._sop_id(doc.name, loaded[0].page_content if loaded else "")
+
+        sections: list[Document] = []
+        for page in loaded:
+            if page.metadata.get("format") == "markdown":
+                # Markdown SOPs are split on their headings first
+                sections += self._header_splitter.split_text(page.page_content)
+            else:
+                # CSV rows, SQL and text files have no headings, so keep them whole
+                sections.append(page)
+        sections = self._size_splitter.split_documents(sections)
 
         ids = []
         for i, chunk in enumerate(sections):
